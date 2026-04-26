@@ -1,0 +1,213 @@
+#include "Application.h"
+#include "JniBridge.h"
+#include "../core/Logger.h"
+#include "../memory/Hooks.h"
+#include "../memory/HwBp.h"
+#include "../memory/Player.h"
+
+#include <Windows.h>
+#include <MinHook.h>
+#include <sstream>
+#include <string>
+
+namespace rain
+{
+    namespace
+    {
+        std::string ToHex(uintptr_t value)
+        {
+            std::ostringstream stream;
+            stream << std::hex << value;
+            return stream.str();
+        }
+    }
+
+    Application::Application(HMODULE module)
+        : m_Module(module),
+        m_Running(true),
+        m_UseHwBp(false)
+    {
+    }
+
+    void Application::Run()
+    {
+        Initialize();
+
+        while (m_Running)
+        {
+            Update();
+            Sleep(500);
+        }
+
+        Shutdown();
+    }
+
+    void Application::Initialize()
+    {
+        Logger::Initialize();
+        Logger::Info("Application initialized.");
+
+        if (MH_Initialize() == MH_OK)
+            Logger::Info("MinHook initialized.");
+        else
+            Logger::Error("Failed to initialize MinHook.");
+
+        if (JniBridge::Initialize())
+            Logger::Info("JNI bridge initialized.");
+        else
+            Logger::Info("JNI bridge not initialized (continuing).");
+
+        // Prefer the hardware breakpoint approach: it targets the player-specific
+        // "mov eax,[rsi+0C]" instruction (4 hits/cycle, RSI = player base).
+        // Does not modify JIT code, so it is immune to JVM deoptimization crashes.
+        if (HwBp::Install())
+        {
+            Logger::Info("HwBp active (player-specific, RSI-based). MinHook not used.");
+            m_UseHwBp = true;
+        }
+        else
+        {
+            // Fall back to the MinHook generic approach.
+            Logger::Info("HwBp pattern not found. Falling back to MinHook.");
+            if (Hooks::Initialize())
+                Logger::Info("Hooks initialized.");
+            else
+                Logger::Error("Failed to initialize hooks.");
+            m_UseHwBp = false;
+        }
+
+        Logger::Info("Press F6 to rehook/reinstall.");
+        Logger::Info("Press END to unload.");
+    }
+
+    void Application::Update()
+    {
+        constexpr int  kMaxExpectedPlayerHp  = 1500;
+        constexpr long kRehookAfterTicks     = 20;   // ~10 s at 500 ms/tick
+        constexpr DWORD kRefreshThreadsMs    = 5000; // re-apply DR0 every 5 s
+
+        static DWORD lastHpLogTick      = 0;
+        static DWORD lastNoBaseLogTick  = 0;
+        static DWORD lastThreadRefresh  = 0;
+        static long  lastHitCount       = 0;
+        static int   noHitTicks         = 0;
+        static int   rehookAttempts     = 0;
+
+        const DWORD now = GetTickCount();
+
+        if (GetAsyncKeyState(VK_END) & 1)
+        {
+            Logger::Info("Unload requested.");
+            m_Running = false;
+            return;
+        }
+
+        // F6: reinstall whichever approach is active.
+        if (GetAsyncKeyState(VK_F6) & 1)
+        {
+            Logger::Info("Reinstall solicitado (F6).");
+            Player::SetBase(0);
+            if (m_UseHwBp)
+            {
+                HwBp::Remove();
+                if (HwBp::Install())
+                    Logger::Info("HwBp reinstalado com sucesso.");
+                else
+                    Logger::Error("HwBp reinstall falhou.");
+            }
+            else
+            {
+                if (Hooks::Reinitialize())
+                    Logger::Info("Rehook aplicado com sucesso.");
+                else
+                    Logger::Error("Rehook falhou.");
+            }
+            noHitTicks    = 0;
+            rehookAttempts = 0;
+            lastHitCount  = 0;
+            return;
+        }
+
+        // HwBp: periodically re-apply DR0 to threads created after Install().
+        if (m_UseHwBp && now - lastThreadRefresh >= kRefreshThreadsMs)
+        {
+            HwBp::RefreshThreads();
+            lastThreadRefresh = now;
+        }
+
+        // MinHook fallback: auto-rehook when hook stops firing.
+        if (!m_UseHwBp && !Player::GetBase())
+        {
+            const long currentHits = Hooks::GetHitCount();
+            if (currentHits == lastHitCount)
+            {
+                if (++noHitTicks >= kRehookAfterTicks)
+                {
+                    ++rehookAttempts;
+                    Logger::Info("Sem hits no hook. Re-scan/rehook tentativa #" +
+                                 std::to_string(rehookAttempts));
+                    if (Hooks::Reinitialize())
+                        Logger::Info("Rehook aplicado com sucesso.");
+                    else
+                        Logger::Error("Rehook falhou.");
+                    noHitTicks   = 0;
+                    lastHitCount = 0;
+                }
+            }
+            else
+            {
+                noHitTicks   = 0;
+                lastHitCount = currentHits;
+            }
+        }
+
+        const auto base = Player::GetBase();
+
+        if (!base)
+        {
+            if (now - lastNoBaseLogTick >= 2000)
+            {
+                Logger::Info("Aguardando captura de playerBase...");
+                lastNoBaseLogTick = now;
+            }
+            return;
+        }
+
+        noHitTicks    = 0;
+        rehookAttempts = 0;
+
+        int hp = 0;
+        if (!Player::TryGetHP(hp))
+        {
+            Player::SetBase(0);
+            return;
+        }
+
+        if (hp <= 0 || hp > kMaxExpectedPlayerHp)
+        {
+            Logger::Info("HP fora da faixa (" + std::to_string(hp) + "). Ignorando.");
+            Player::SetBase(0);
+            return;
+        }
+
+        if (now - lastHpLogTick >= 1000)
+        {
+            Logger::Info("Base: 0x" + ToHex(base) + " | HP: " + std::to_string(hp));
+            lastHpLogTick = now;
+        }
+    }
+
+    void Application::Shutdown()
+    {
+        if (m_UseHwBp)
+            HwBp::Remove();
+        else
+            Hooks::Shutdown();
+
+        JniBridge::Shutdown();
+        MH_Uninitialize();
+
+        Logger::Info("Application shutdown.");
+        Logger::Shutdown();
+    }
+}

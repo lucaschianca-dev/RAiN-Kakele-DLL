@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="RAiN_Bot.vcxproj" Id="bb66b003-cc67-4e4e-acff-b1fc7b9cc2f9" />
+</Solution>

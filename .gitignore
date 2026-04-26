@@ -1,0 +1,7 @@
+.vs/
+x64/
+Debug/
+Release/
+RAiN_Bot.vcxproj.user
+*.suo
+*.vsidx
