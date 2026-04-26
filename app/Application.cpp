@@ -82,16 +82,18 @@ namespace rain
 
     void Application::Update()
     {
-        constexpr int  kMaxExpectedPlayerHp  = 1500;
-        constexpr long kRehookAfterTicks     = 20;   // ~10 s at 500 ms/tick
-        constexpr DWORD kRefreshThreadsMs    = 5000; // re-apply DR0 every 5 s
+        constexpr int   kMaxExpectedPlayerHp = 1500;
+        constexpr long  kRehookAfterTicks    = 20;    // ~10 s at 500 ms/tick
+        constexpr DWORD kRefreshThreadsMs    = 5000;  // maintenance refresh every 5 s
+        constexpr int   kHwBpRetryTicks      = 6;     // retry HwBp every 3 s
 
-        static DWORD lastHpLogTick      = 0;
-        static DWORD lastNoBaseLogTick  = 0;
-        static DWORD lastThreadRefresh  = 0;
-        static long  lastHitCount       = 0;
-        static int   noHitTicks         = 0;
-        static int   rehookAttempts     = 0;
+        static DWORD lastHpLogTick     = 0;
+        static DWORD lastNoBaseLogTick = 0;
+        static DWORD lastThreadRefresh = 0;
+        static long  lastHitCount      = 0;
+        static int   noHitTicks        = 0;
+        static int   rehookAttempts    = 0;
+        static int   hwBpRetryTick     = 0;
 
         const DWORD now = GetTickCount();
 
@@ -107,6 +109,8 @@ namespace rain
         {
             Logger::Info("Reinstall solicitado (F6).");
             Player::SetBase(0);
+            Player::SetManaBase(0);
+            Player::SetCoordBase(0);
             if (m_UseHwBp)
             {
                 HwBp::Remove();
@@ -128,11 +132,32 @@ namespace rain
             return;
         }
 
-        // HwBp: periodically re-apply DR0 to threads created after Install().
-        if (m_UseHwBp && now - lastThreadRefresh >= kRefreshThreadsMs)
+        // HwBp lazy retry: JIT may not have compiled the patterns at inject time.
+        // Every 3 s, try again until installed.
+        if (!m_UseHwBp && ++hwBpRetryTick >= kHwBpRetryTicks)
         {
-            HwBp::RefreshThreads();
-            lastThreadRefresh = now;
+            hwBpRetryTick = 0;
+            if (HwBp::Install())
+            {
+                Logger::Info("HwBp instalado (retry). Desativando MinHook.");
+                Hooks::Shutdown();
+                Player::SetBase(0);
+                m_UseHwBp = true;
+                return;
+            }
+        }
+
+        // HwBp: aggressive refresh until all bases captured; maintenance every 5 s after.
+        if (m_UseHwBp)
+        {
+            const bool allCaptured = Player::GetBase() && Player::GetManaBase() && Player::GetCoordBase();
+            if (!allCaptured)
+                HwBp::RefreshThreads();
+            else if (now - lastThreadRefresh >= kRefreshThreadsMs)
+            {
+                HwBp::RefreshThreads();
+                lastThreadRefresh = now;
+            }
         }
 
         // MinHook fallback: auto-rehook when hook stops firing.
@@ -192,7 +217,21 @@ namespace rain
 
         if (now - lastHpLogTick >= 1000)
         {
-            Logger::Info("Base: 0x" + ToHex(base) + " | HP: " + std::to_string(hp));
+            std::string line = "HP: " + std::to_string(hp);
+
+            int mana = 0;
+            if (Player::TryGetMana(mana))
+                line += " | Mana: " + std::to_string(mana);
+            else
+                line += " | Mana: aguardando...";
+
+            int x = 0, y = 0, z = 0;
+            if (Player::TryGetCoords(x, y, z))
+                line += " | Pos: " + std::to_string(x) + "," + std::to_string(y) + "," + std::to_string(z);
+            else
+                line += " | Pos: aguardando...";
+
+            Logger::Info(line);
             lastHpLogTick = now;
         }
     }

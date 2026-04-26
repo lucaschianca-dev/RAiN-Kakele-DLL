@@ -10,29 +10,65 @@
 
 namespace rain
 {
-    // Bytes around the player-specific HP read in JIT code:
-    //   2AA808B4C06: 48 83 87 A8 05 00 00 01  add qword ptr [rdi+5A8h],1
-    //   2AA808B4C0E: 8B 46 0C                 mov eax,[rsi+0C]   <- target
-    //   2AA808B4C11: 49 8B F0                 mov rsi,r8
+    // -------------------------------------------------------------------------
+    // HP pattern  (DR0 — execution BP, ~4 hits/cycle, RSI = player entity base)
     //
-    // The absolute mov-rdi before it (48 BF xx...) changes per session, so the
-    // pattern starts at the stable "add [rdi+5A8h],1" instruction.
-    // Offset of "8B 46 0C" within this pattern: +8.
-    static constexpr const char* kHpPattern  = "48 83 87 A8 05 00 00 01 8B 46 0C 49 8B F0";
-    static constexpr int         kHpOffset   = 8;
+    //   48 83 87 A8 05 00 00 01  add qword ptr [rdi+5A8h],1
+    //   8B 46 0C                 mov eax,[rsi+0C]   <- DR0 here
+    //   49 8B F0                 mov rsi,r8
+    //
+    //   ?? ?? = lower 2 bytes of counter offset (JIT-variable per session)
+    //   Offset+8 within pattern = target instruction
+    // -------------------------------------------------------------------------
+    static constexpr const char* kHpPattern = "48 83 87 ?? ?? 00 00 01 8B 46 0C 49 8B F0";
+    static constexpr int         kHpOffset  = 8;
 
-    static uintptr_t s_BpAddress = 0;
+    // -------------------------------------------------------------------------
+    // Mana pattern  (DR1 — execution BP, ~7 hits/cycle, RDX = mana entity base)
+    //
+    //   55                       push rbp
+    //   48 83 EC 30              sub rsp,30
+    //   8B 42 64                 mov eax,[rdx+64]   <- DR1 here
+    //   48 83 C4 30              add rsp,30
+    //   5D                       pop rbp
+    //   4D 8B 97 08 01 00 00     mov r10,[r15+108]  (safepoint poll)
+    //   41 85 02                 test [r10],eax
+    //   C3                       ret
+    //
+    //   Read-based: fires continuously — no mana spend required
+    //   Offset+5 within pattern = target instruction
+    // -------------------------------------------------------------------------
+    static constexpr const char* kManaPattern = "55 48 83 EC 30 8B 42 64 48 83 C4 30 5D 4D 8B 97 08 01 00 00 41 85 02 C3";
+    static constexpr int         kManaOffset  = 5;
+
+    // -------------------------------------------------------------------------
+    // Coord pattern  (DR2 — execution BP, ~18 hits/cycle, RSI = coord entity base)
+    //
+    //   48 83 83 ?? ?? 00 00 01  add qword ptr [rbx+140h],1
+    //   8B 76 20                 mov esi,[rsi+20]   <- DR2 here  (X = [base+0x20])
+    //   8B 7A 1C                 mov edi,[rdx+1C]
+    //   48 C1 E7 03              shl rdi,3
+    //   48 3B 07                 cmp rax,[rdi]
+    //   48 8B DF                 mov rbx,rdi
+    //
+    //   Y = [base+0x24], Z = [base+0x28]  (packed after X in same Java object)
+    //   ?? ?? = lower 2 bytes of counter offset (JIT-variable per session)
+    //   Offset+8 within pattern = target instruction
+    // -------------------------------------------------------------------------
+    static constexpr const char* kCoordPattern = "48 83 83 ?? ?? 00 00 01 8B 76 20 8B 7A 1C 48 C1 E7 03 48 3B 07 48 8B DF";
+    static constexpr int         kCoordOffset  = 8;
+
+    static uintptr_t s_HpAddr    = 0;
+    static uintptr_t s_ManaAddr  = 0;
+    static uintptr_t s_CoordAddr = 0;
     static PVOID     s_VehHandle = nullptr;
 
-    // Per-thread flag: true while we are waiting for the TF single-step that
-    // fires after the breakpointed instruction executes.
-    thread_local static bool tl_WaitSingleStep = false;
+    // Per-thread bitmask: bit0=HP re-arm pending, bit1=Mana, bit2=Coord
+    thread_local static int tl_WaitRearm = 0;
 
     static std::string ToHex(uintptr_t v)
     {
-        std::ostringstream o;
-        o << std::hex << v;
-        return o.str();
+        std::ostringstream o; o << std::hex << v; return o.str();
     }
 
     static bool IsReadable(uintptr_t addr)
@@ -41,14 +77,16 @@ namespace rain
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != sizeof(mbi))
             return false;
-        if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD))
-            return false;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD)) return false;
         const DWORD p = mbi.Protect & 0xFF;
         return p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY
             || p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE
             || p == PAGE_EXECUTE_WRITECOPY;
     }
 
+    // -------------------------------------------------------------------------
+    // VEH handler — shared for all three breakpoints
+    // -------------------------------------------------------------------------
     static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* pEx)
     {
         if (pEx->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP)
@@ -56,11 +94,9 @@ namespace rain
 
         CONTEXT* ctx = pEx->ContextRecord;
 
-        // DR0 execution breakpoint: fired BEFORE the instruction at s_BpAddress.
-        // Dr6 bit 0 = DR0 condition met.
-        if ((ctx->Dr6 & 1) && ctx->Rip == s_BpAddress)
+        // ---- DR0: HP read (mov eax,[rsi+0C]) --------------------------------
+        if ((ctx->Dr6 & 1) && ctx->Rip == s_HpAddr)
         {
-            // RSI holds the player entity base (instruction has not executed yet).
             const uintptr_t base = ctx->Rsi;
             if (base && IsReadable(base + 0x0C))
             {
@@ -68,52 +104,90 @@ namespace rain
                 if (hp > 0)
                 {
                     if (Player::GetBase() != base)
-                        Logger::Info("HwBp: playerBase=0x" + ToHex(base)
-                                     + " HP=" + std::to_string(hp));
+                        Logger::Info("HwBp HP: base=0x" + ToHex(base) + " HP=" + std::to_string(hp));
                     Player::SetBase(base);
                 }
             }
-
-            // Disable DR0 to prevent re-triggering on the same instruction,
-            // and enable the trap flag so we can re-arm after one step.
-            ctx->Dr7 &= ~1ULL;
+            ctx->Dr7 &= ~0x01ULL;
             ctx->Dr6  = 0;
-            ctx->EFlags |= 0x100; // set TF
-            tl_WaitSingleStep = true;
+            ctx->EFlags |= 0x100;
+            tl_WaitRearm |= 1;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
 
-        // TF single-step: fired AFTER the instruction we just stepped over.
-        // Re-arm DR0 so the next call to the player HP getter is caught.
-        if (tl_WaitSingleStep)
+        // ---- DR1: Mana read (mov eax,[rdx+64]) ------------------------------
+        if ((ctx->Dr6 & 2) && ctx->Rip == s_ManaAddr)
         {
-            tl_WaitSingleStep = false;
-            ctx->Dr0    = s_BpAddress;
-            ctx->Dr7   |= 1;
-            ctx->EFlags &= ~0x100ULL; // clear TF (it auto-clears, but be explicit)
+            const uintptr_t manaBase = ctx->Rdx;
+            if (manaBase && IsReadable(manaBase + 0x64))
+            {
+                const int mana = *reinterpret_cast<int*>(manaBase + 0x64);
+                if (mana >= 0)
+                {
+                    if (Player::GetManaBase() != manaBase)
+                        Logger::Info("HwBp Mana: base=0x" + ToHex(manaBase) + " Mana=" + std::to_string(mana));
+                    Player::SetManaBase(manaBase);
+                }
+            }
+            ctx->Dr7 &= ~0x04ULL;
+            ctx->Dr6  = 0;
+            ctx->EFlags |= 0x100;
+            tl_WaitRearm |= 2;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        // ---- DR2: Coord read (mov esi,[rsi+20]) -----------------------------
+        if ((ctx->Dr6 & 4) && ctx->Rip == s_CoordAddr)
+        {
+            const uintptr_t coordBase = ctx->Rsi;
+            if (coordBase && IsReadable(coordBase + 0x20))
+            {
+                const int x = *reinterpret_cast<int*>(coordBase + 0x20);
+                if (x > 0)
+                {
+                    if (Player::GetCoordBase() != coordBase)
+                        Logger::Info("HwBp Coord: base=0x" + ToHex(coordBase) + " X=" + std::to_string(x));
+                    Player::SetCoordBase(coordBase);
+                }
+            }
+            ctx->Dr7 &= ~0x10ULL;
+            ctx->Dr6  = 0;
+            ctx->EFlags |= 0x100;
+            tl_WaitRearm |= 4;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        // ---- TF single-step: re-arm whichever DR(s) were pending ------------
+        if (tl_WaitRearm)
+        {
+            if (tl_WaitRearm & 1) { ctx->Dr0 = s_HpAddr;    ctx->Dr7 |= 0x01; }
+            if (tl_WaitRearm & 2) { ctx->Dr1 = s_ManaAddr;  ctx->Dr7 |= 0x04; }
+            if (tl_WaitRearm & 4) { ctx->Dr2 = s_CoordAddr; ctx->Dr7 |= 0x10; }
+            tl_WaitRearm = 0;
+            ctx->EFlags &= ~0x100ULL;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
 
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
-    static void SetDr0OnThread(DWORD tid, uintptr_t addr, bool enable)
+    // -------------------------------------------------------------------------
+    // Thread-level DR helpers
+    // -------------------------------------------------------------------------
+    static void SetDrsOnThread(DWORD tid)
     {
         if (tid == GetCurrentThreadId()) return;
-
-        HANDLE h = OpenThread(
-            THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME,
-            FALSE, tid);
+        HANDLE h = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, tid);
         if (!h) return;
-
         if (SuspendThread(h) != static_cast<DWORD>(-1))
         {
             CONTEXT ctx{};
             ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
             if (GetThreadContext(h, &ctx))
             {
-                if (enable) { ctx.Dr0 = addr; ctx.Dr7 = (ctx.Dr7 & ~0xFULL) | 1ULL; }
-                else        { ctx.Dr7 &= ~1ULL; }
+                if (s_HpAddr)    { ctx.Dr0 = s_HpAddr;    ctx.Dr7 |= 0x01; }
+                if (s_ManaAddr)  { ctx.Dr1 = s_ManaAddr;  ctx.Dr7 |= 0x04; }
+                if (s_CoordAddr) { ctx.Dr2 = s_CoordAddr; ctx.Dr7 |= 0x10; }
                 SetThreadContext(h, &ctx);
             }
             ResumeThread(h);
@@ -121,68 +195,137 @@ namespace rain
         CloseHandle(h);
     }
 
-    static void ApplyToAllThreads(uintptr_t addr, bool enable)
+    static void ClearDrsOnThread(DWORD tid)
+    {
+        if (tid == GetCurrentThreadId()) return;
+        HANDLE h = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, tid);
+        if (!h) return;
+        if (SuspendThread(h) != static_cast<DWORD>(-1))
+        {
+            CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            if (GetThreadContext(h, &ctx))
+            {
+                ctx.Dr7 &= ~(0x01ULL | 0x04ULL | 0x10ULL);
+                SetThreadContext(h, &ctx);
+            }
+            ResumeThread(h);
+        }
+        CloseHandle(h);
+    }
+
+    static void ForAllThreads(void(*fn)(DWORD))
     {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap == INVALID_HANDLE_VALUE) return;
-
         const DWORD pid = GetCurrentProcessId();
         THREADENTRY32 te{ sizeof(te) };
         if (Thread32First(snap, &te))
         {
-            do
-            {
-                if (te.th32OwnerProcessID == pid)
-                    SetDr0OnThread(te.th32ThreadID, addr, enable);
-            } while (Thread32Next(snap, &te));
+            do { if (te.th32OwnerProcessID == pid) fn(te.th32ThreadID); }
+            while (Thread32Next(snap, &te));
         }
         CloseHandle(snap);
     }
 
-    static void SetDr0OnCurrentThread(uintptr_t addr, bool enable)
+    static void SetDrsOnCurrentThread()
     {
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
         GetThreadContext(GetCurrentThread(), &ctx);
-        if (enable) { ctx.Dr0 = addr; ctx.Dr7 = (ctx.Dr7 & ~0xFULL) | 1ULL; }
-        else        { ctx.Dr7 &= ~1ULL; }
+        if (s_HpAddr)    { ctx.Dr0 = s_HpAddr;    ctx.Dr7 |= 0x01; }
+        if (s_ManaAddr)  { ctx.Dr1 = s_ManaAddr;  ctx.Dr7 |= 0x04; }
+        if (s_CoordAddr) { ctx.Dr2 = s_CoordAddr; ctx.Dr7 |= 0x10; }
         SetThreadContext(GetCurrentThread(), &ctx);
     }
 
+    static void ClearDrsOnCurrentThread()
+    {
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        GetThreadContext(GetCurrentThread(), &ctx);
+        ctx.Dr7 &= ~(0x01ULL | 0x04ULL | 0x10ULL);
+        SetThreadContext(GetCurrentThread(), &ctx);
+    }
+
+    // -------------------------------------------------------------------------
+    // Public API
+    // -------------------------------------------------------------------------
     bool HwBp::Install()
     {
-        auto matches = PatternScanner::FindAllPatternsInExecutableMemory(kHpPattern, 0, 0);
-        if (matches.empty())
+        bool anyInstalled = false;
+
+        // HP breakpoint (DR0)
         {
-            Logger::Info("HwBp: player HP pattern not found in executable memory.");
-            return false;
+            auto matches = PatternScanner::FindAllPatternsInExecutableMemory(kHpPattern, 0, 0);
+            if (!matches.empty())
+            {
+                s_HpAddr = matches[0] + kHpOffset;
+                Logger::Info("HwBp HP  : 0x" + ToHex(s_HpAddr)
+                             + " (" + std::to_string(matches.size()) + " match(es))");
+                anyInstalled = true;
+            }
+            else
+            {
+                Logger::Info("HwBp HP: pattern not found.");
+            }
         }
 
-        s_BpAddress = matches[0] + kHpOffset;
-        Logger::Info("HwBp: player HP instruction at 0x" + ToHex(s_BpAddress)
-                     + " (" + std::to_string(matches.size()) + " pattern match(es))");
+        // Mana breakpoint (DR1)
+        {
+            auto matches = PatternScanner::FindAllPatternsInExecutableMemory(kManaPattern, 0, 0);
+            if (!matches.empty())
+            {
+                s_ManaAddr = matches[0] + kManaOffset;
+                Logger::Info("HwBp Mana: 0x" + ToHex(s_ManaAddr)
+                             + " (" + std::to_string(matches.size()) + " match(es))");
+                anyInstalled = true;
+            }
+            else
+            {
+                Logger::Info("HwBp Mana: pattern not found.");
+            }
+        }
+
+        // Coord breakpoint (DR2)
+        {
+            auto matches = PatternScanner::FindAllPatternsInExecutableMemory(kCoordPattern, 0, 0);
+            if (!matches.empty())
+            {
+                s_CoordAddr = matches[0] + kCoordOffset;
+                Logger::Info("HwBp Coord: 0x" + ToHex(s_CoordAddr)
+                             + " (" + std::to_string(matches.size()) + " match(es))");
+                anyInstalled = true;
+            }
+            else
+            {
+                Logger::Info("HwBp Coord: pattern not found.");
+            }
+        }
+
+        if (!anyInstalled)
+            return false;
 
         s_VehHandle = AddVectoredExceptionHandler(1, VehHandler);
         if (!s_VehHandle)
         {
             Logger::Error("HwBp: failed to register VEH.");
-            s_BpAddress = 0;
+            s_HpAddr = s_ManaAddr = s_CoordAddr = 0;
             return false;
         }
 
-        ApplyToAllThreads(s_BpAddress, true);
-        SetDr0OnCurrentThread(s_BpAddress, true);
-
-        Logger::Info("HwBp: hardware breakpoint installed on all threads.");
+        ForAllThreads(SetDrsOnThread);
+        SetDrsOnCurrentThread();
+        Logger::Info("HwBp: breakpoints installed on all threads.");
         return true;
     }
 
     void HwBp::Remove()
     {
-        s_BpAddress = 0;
+        s_HpAddr = s_ManaAddr = s_CoordAddr = 0;
 
-        ApplyToAllThreads(0, false);
-        SetDr0OnCurrentThread(0, false);
+        ForAllThreads(ClearDrsOnThread);
+        ClearDrsOnCurrentThread();
 
         if (s_VehHandle)
         {
@@ -190,17 +333,17 @@ namespace rain
             s_VehHandle = nullptr;
         }
 
-        Logger::Info("HwBp: hardware breakpoint removed.");
+        Logger::Info("HwBp: breakpoints removed.");
     }
 
     bool HwBp::IsInstalled()
     {
-        return s_BpAddress != 0 && s_VehHandle != nullptr;
+        return s_VehHandle != nullptr;
     }
 
     void HwBp::RefreshThreads()
     {
-        if (!s_BpAddress) return;
-        ApplyToAllThreads(s_BpAddress, true);
+        if (!s_HpAddr && !s_ManaAddr && !s_CoordAddr) return;
+        ForAllThreads(SetDrsOnThread);
     }
 }
