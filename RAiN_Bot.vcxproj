@@ -142,6 +142,7 @@
   <ItemGroup>
     <ClInclude Include="app\Application.h" />
     <ClInclude Include="app\JniBridge.h" />
+    <ClInclude Include="features\Navigation.h" />
     <ClInclude Include="core\Logger.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="memory\Hooks.h" />
@@ -154,6 +155,7 @@
   <ItemGroup>
     <ClCompile Include="app\Application.cpp" />
     <ClCompile Include="app\JniBridge.cpp" />
+    <ClCompile Include="features\Navigation.cpp" />
     <ClCompile Include="core\Logger.cpp" />
     <ClCompile Include="dllmain.cpp" />
     <ClCompile Include="memory\Hooks.cpp" />

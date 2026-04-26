@@ -140,13 +140,12 @@ namespace rain
         if ((ctx->Dr6 & 4) && ctx->Rip == s_CoordAddr)
         {
             const uintptr_t coordBase = ctx->Rsi;
-            if (coordBase && IsReadable(coordBase + 0x20))
+            if (coordBase && IsReadable(coordBase + 0x20) && !Player::GetCoordBase())
             {
                 const int x = *reinterpret_cast<int*>(coordBase + 0x20);
                 if (x > 0)
                 {
-                    if (Player::GetCoordBase() != coordBase)
-                        Logger::Info("HwBp Coord: base=0x" + ToHex(coordBase) + " X=" + std::to_string(x));
+                    Logger::Info("HwBp Coord: base=0x" + ToHex(coordBase) + " X=" + std::to_string(x));
                     Player::SetCoordBase(coordBase);
                 }
             }

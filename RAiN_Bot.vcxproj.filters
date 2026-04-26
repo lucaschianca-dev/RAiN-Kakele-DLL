@@ -60,6 +60,12 @@
     <ClInclude Include="memory\PatternScanner.h">
       <Filter>Arquivos de Cabeçalho</Filter>
     </ClInclude>
+    <ClInclude Include="memory\HwBp.h">
+      <Filter>memory</Filter>
+    </ClInclude>
+    <ClInclude Include="features\Navigation.h">
+      <Filter>features</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="dllmain.cpp">
@@ -97,6 +103,12 @@
     </ClCompile>
     <ClCompile Include="memory\PatternScanner.cpp">
       <Filter>Arquivos de Origem</Filter>
+    </ClCompile>
+    <ClCompile Include="memory\HwBp.cpp">
+      <Filter>memory</Filter>
+    </ClCompile>
+    <ClCompile Include="features\Navigation.cpp">
+      <Filter>features</Filter>
     </ClCompile>
   </ItemGroup>
 </Project>

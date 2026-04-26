@@ -4,6 +4,7 @@
 #include "../memory/Hooks.h"
 #include "../memory/HwBp.h"
 #include "../memory/Player.h"
+#include "../features/Navigation.h"
 
 #include <Windows.h>
 #include <MinHook.h>
@@ -77,6 +78,8 @@ namespace rain
         }
 
         Logger::Info("Press F6 to rehook/reinstall.");
+        Logger::Info("Press F7 to test minimap MoveTo (player+20 tiles X).");
+        Logger::Info("Press F8 to log mouse client coords (minimap calibration).");
         Logger::Info("Press END to unload.");
     }
 
@@ -129,6 +132,31 @@ namespace rain
             noHitTicks    = 0;
             rehookAttempts = 0;
             lastHitCount  = 0;
+            return;
+        }
+
+        // F8: log current mouse client coords for minimap calibration.
+        if (GetAsyncKeyState(VK_F8) & 1)
+        {
+            HWND hwnd = FindWindowA(nullptr, "Kakele");
+            if (hwnd)
+            {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                Logger::Info("Mouse client: (" + std::to_string(pt.x) + "," + std::to_string(pt.y) + ")");
+            }
+            else
+                Logger::Error("F8: janela nao encontrada.");
+            return;
+        }
+
+        // F7: navigate to kNavTargetX / kNavTargetY — change these to test any destination.
+        static constexpr int kNavTargetX = 242;
+        static constexpr int kNavTargetY = 482;
+        if (GetAsyncKeyState(VK_F7) & 1)
+        {
+            Navigation::MoveTo(kNavTargetX, kNavTargetY);
             return;
         }
 
