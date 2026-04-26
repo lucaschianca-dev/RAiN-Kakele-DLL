@@ -80,35 +80,48 @@ Cheat Engine's "Find what accesses" on the player HP address (`61021529C`) revea
 - Only **4 accesses per cycle** — this instruction is called exclusively by the player's update loop, not for mobs.
 - The high-hit instructions (`mov eax,[rdx+0C]` with 7563 hits, `mov r11d,[rdx+0C]`) are for all entities and should be ignored.
 
-### HwBp pattern (player-specific)
+### HwBp patterns (DR0 = HP, DR1 = Mana)
 
+**HP — DR0, execution BP fires BEFORE `mov eax,[rsi+0C]` (READ, ~4 hits/cycle):**
 ```
 48 83 87 A8 05 00 00 01  8B 46 0C  49 8B F0
-│ add qword ptr [rdi+5A8h],1 │mov eax,[rsi+0C]│mov rsi,r8 │
-                              ↑ offset +8 = target
+│   add [rdi+5A8h],1    │mov eax,[rsi+0C]│mov rsi,r8│
+                          ↑ offset +8 = DR0 target
 ```
+Captured: `ctx->Rsi` = player entity base → read HP from `[base + 0x0C]`.
 
-- The `mov rdi, <absolute_addr>` before this is session-specific (excluded from pattern)
-- The `A8 05 00 00` is an instruction-relative offset (stable across sessions)
-- **1 unique match** found across all executable memory — no ambiguity
+**Mana — DR1, execution BP fires BEFORE `mov eax,[rdx+64]` (READ, ~7 hits/cycle, fires continuously):**
+```
+55  48 83 EC 30  8B 42 64  48 83 C4 30  5D  4D 8B 97 08 01 00 00  41 85 02  C3
+push│ sub rsp,30 │mov eax,[rdx+64]│add rsp,30│pop│ mov r10,[r15+108] │test│ret
+                  ↑ offset +5 = DR1 target
+```
+Captured: `ctx->Rdx` = mana entity base → read mana from `*reinterpret_cast<int*>(ctx->Rdx + 0x64)`.
+- Fires ~7 times/cycle regardless of mana spend — mana base captured immediately on load
+- Safepoint poll bytes (`4D 8B 97 08 01 00 00 41 85 02`) make pattern uniquely identifiable
+- Produces **1 unique match** in executable memory
 
-### HwBp execution flow (VEH + DR0)
+- HP pattern produces **1 unique match**; HP and mana are **different Java objects** (different entity bases)
+- Both bases change every session restart; GC can move them mid-session
 
-1. `HwBp::Install()` scans for the pattern, sets DR0 = instruction address on all threads
-2. When any Java thread reaches `mov eax,[rsi+0C]`, DR0 fires a `EXCEPTION_SINGLE_STEP` **before** the instruction executes
-3. VEH reads `ctx->Rsi` = player base, reads HP from `[Rsi+0x0C]`, updates `Player::SetBase()`
-4. Clears DR0, sets TF (trap flag) — the instruction executes normally
-5. TF fires after one step → re-arms DR0 for the next call
-6. `HwBp::RefreshThreads()` re-applies DR0 every 5 s for threads created after install
+### HwBp execution flow (VEH + DR0/DR1)
 
-This approach **does not modify JIT code at all**, making it immune to JVM deoptimization.
+VEH checks `ctx->Dr6` bits to distinguish which DR fired:
+- **Bit 0** (DR0, HP read): capture RSI, disable DR0, set TF → re-arm on TF
+- **Bit 1** (DR1, Mana write): capture RDX, disable DR1, set TF → re-arm on TF
+- `tl_WaitRearm` is `thread_local int` bitmask (bit0=HP, bit1=Mana) so both can be pending simultaneously on independent threads
+- `HwBp::RefreshThreads()` called every 5 s re-applies DR0+DR1 to new threads
+
+This approach **does not modify JIT code at all**, immune to JVM deoptimization.
 
 ### Player entity facts (Kakele)
 
-- HP offset from entity base: `0x0C` (first int field — standard HotSpot object layout with compressed OOPs: 12-byte header, first field at offset 12)
-- Internal HP = display HP (confirmed: RAX = 0x2CA = 714 = displayed max HP)
-- Player base is stable within a session but changes every restart (GC can also move it, so `Player::SetBase()` must be updated on every HwBp hit)
-- Max HP observed: 714 (may grow with levels); `kMaxExpectedPlayerHp = 1500` in Application.cpp
+- HP offset from player base: `0x0C` — internal value = display value (714 max confirmed)
+- Mana offset from mana base: `0x64` — confirmed via CE write scan (3 hits = 3 mana spends)
+- HP base ≠ mana base — two separate Java objects on the GC heap
+- Both bases change every session restart; GC can move them mid-session
+- `Player::SetBase()` updated on every HP HwBp hit; `Player::SetManaBase()` on every mana spend
+- `kMaxExpectedPlayerHp = 1500` in Application.cpp
 
 ### Memory Safety Pattern
 

@@ -128,11 +128,21 @@ namespace rain
             return;
         }
 
-        // HwBp: periodically re-apply DR0 to threads created after Install().
-        if (m_UseHwBp && now - lastThreadRefresh >= kRefreshThreadsMs)
+        // HwBp: re-apply DRs to threads that were created after Install() or that
+        // had SetThreadContext silently fail (JVM threads in kernel/lock state).
+        // Aggressive (every tick) until both bases are captured; then every 5 s.
+        if (m_UseHwBp)
         {
-            HwBp::RefreshThreads();
-            lastThreadRefresh = now;
+            const bool bothCaptured = Player::GetBase() && Player::GetManaBase();
+            if (!bothCaptured)
+            {
+                HwBp::RefreshThreads();
+            }
+            else if (now - lastThreadRefresh >= kRefreshThreadsMs)
+            {
+                HwBp::RefreshThreads();
+                lastThreadRefresh = now;
+            }
         }
 
         // MinHook fallback: auto-rehook when hook stops firing.
@@ -192,7 +202,15 @@ namespace rain
 
         if (now - lastHpLogTick >= 1000)
         {
-            Logger::Info("Base: 0x" + ToHex(base) + " | HP: " + std::to_string(hp));
+            std::string line = "HP: " + std::to_string(hp);
+
+            int mana = 0;
+            if (Player::TryGetMana(mana))
+                line += " | Mana: " + std::to_string(mana);
+            else
+                line += " | Mana: aguardando...";
+
+            Logger::Info(line);
             lastHpLogTick = now;
         }
     }
